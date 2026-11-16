@@ -62,3 +62,30 @@ Possible approach:
    `interface/urban/urban.ts` (fewer steps per simulated hour, so higher speeds on large grids and phones).
 
 ## grid
+
+### Add modified nodal analysis (MNA) branch rows
+
+The solver is plain nodal analysis (`G·V = I`), so every element must be written as `current = conductance × voltage`.
+Elements that cannot are approximated: `Battery` is an ideal source faked with a huge conductance (`INF` = 1e6, default
+`G`), next to the `EPS` = 1e-6 leak to ground, so the matrix spans about 12 orders of magnitude and only about 4
+digits are left in the worst case. There is also no way to write an ideal transformer, an ideal switch (open or closed
+exactly) or an exact voltage source. `Coupled` works around the transformer case with `k < 1` (`MAX_COUPLING` = 0.9999
+in `compute/grid/compute.cpp`); real large power transformers have `k` closer to 1 than that (a magnetising impedance of
+1000 pu already needs about 0.99995), and the stamp scales like `1 / (1 - k²)`.
+
+Not needed yet: the current components (resistors, batteries, capacitors, inductors, lines, coupled inductors) work
+without it, and the tests against exact solutions pass. It becomes necessary once ideal transformers, ideal switches
+(breakers), or a conditioning-clean voltage source are wanted, for example for a realistic grid of generators, inverters
+and transformers.
+
+Possible approach:
+
+1. Give each such element one extra unknown `j` (its branch current) and one extra equation, so the system becomes
+   `[G B; C D] [V; j] = [I; E]`. Take the unknown's index from the same pool as nodes and keep it in `V`.
+2. Ideal voltage source `p`-`n` with EMF `E`: `G[p][m] += 1`, `G[n][m] -= 1`, constraint row
+   `G[m][p] += 1`, `G[m][n] -= 1`, `RHS[m] = E`. This replaces the `INF` hack in `Battery`.
+3. Ideal transformer `v1 = n·v2`: primary current `j`, `i2 = -n·j`, constraint `(V_A - V_B) - n·(V_C - V_D) = 0`. With
+   series leakage and a magnetising inductance this gives the T-model, which removes the `k` limit.
+4. Ideal switch: closed is `V_p - V_n = 0`, open is `j = 0`; toggling is a refactor like any topology change.
+5. In `build_matrix()` skip the `max(0, ·)` diagonal clamp and the `EPS` diagonal term for branch rows (they have zero
+   diagonals by design), and rely on KLU's pivoting.

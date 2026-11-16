@@ -10,6 +10,9 @@ Tags (either may be absent when unknown):
 - **Source**: `Dev` = the developer; `Claude` = the coding assistant.
 
 ## General
+- 2026-11-15 — [Experiment] [Claude] — Tested the new tour placement functions (`pageContent`, `findSpot`) on a synthetic page in headless Chrome: text clipped by an `overflow: hidden` parent and the tour's own elements are ignored; a window over content moves to the nearest empty spot, an already-empty window stays, the highlight is avoided (or left as is when it covers the whole viewport), a user-sized 1200 × 700 window keeps its size inside the viewport; about 1.3–1.9 ms per pass at 1920 × 1080. A first 1% "equally empty" tolerance let the window settle on a sliver of text, so it was removed
+- 2026-11-15 — [Production] [Claude] — `components/use-tour.tsx`: the window now places itself on every scroll, viewport resize, highlight move and slide change: it maps visible page content (text line boxes, images/canvas/SVG, form controls, clipped by overflow ancestors) onto an 8 px grid and moves to the nearest emptiest in-viewport spot that does not overlap the highlight more than now, only when that frees ≥ 5% of its area (`PLACEMENT_*` constants), gliding 200 ms. A drag or resize pins it until the next slide change, which re-places it at the user's size (was: any drag/resize disabled auto-placement for good). `tsc` and Prettier pass; not tried on a real simulation page (Playwright unavailable)
+- 2026-11-15 — [Dev] — `dependencies/tqdm` (tqdm-cpp) checked out; registered in `.gitmodules` but not yet added to the index
 - 2026-11-14 — [Production] [Claude] — US spelling in shared component comments: `components/chart.tsx` ("colour", "honour"), `components/use-tour.tsx` ("colours"); `aria-labelledby` kept (HTML attribute name)
 - 2026-11-14 — [Production] [Claude] — removed the per-chart download added in the previous line (`Chart.exportName`, `ChartRef.exportData`, `ChartSeries.unit`, `VariablePlot.exportName`) at the Dev's request; new `components/data-export.tsx` (`<DataExport>`): sidebar "Download data" block with CSV/Excel buttons over a whole dataset, built on `useExport`
 - 2026-11-14 — [Production] [Claude] — `CLAUDE.md`: improvement ideas and known issues now go in `IMPROVEMENTS.md`, sorted per simulation
@@ -128,4 +131,6 @@ Tags (either may be absent when unknown):
 
 ## grid
 
+- 2026-11-15 — [Dev] — `IMPROVEMENTS.md` `## grid`: logged "Add modified nodal analysis (MNA) branch rows" (replace the `INF`-conductance battery, allow ideal transformers/switches, lift the `MAX_COUPLING` limit)
+- 2026-11-15 — [Production] [Dev] — `compute/grid/compute.cpp`: added a lossless Bergeron transmission line (`Line`/`_Line`, delay ring buffer, `Z0`, `tau`, `delay`) and coupled inductors (`Coupled`/`_Coupled`, L1/L2/M or k, `MAX_COUPLING` = 0.9999 guard); renamed `I_state` → `I_hist`, `abs` → `std::abs`; `python_bindings.cpp` exposes `Line` and `Coupled` (uncommitted)
 - No logs yet.
