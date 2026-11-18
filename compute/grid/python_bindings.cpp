@@ -14,6 +14,7 @@ PYBIND11_MODULE(grid, m)
       .def("get_node", &Simulation::get_node)
       .def("build_matrix", &Simulation::build_matrix)
       .def("step", &Simulation::step)
+      .def("initialize", &Simulation::initialize, py::arg("max_iter") = 50, py::arg("tol") = 1e-9)
       .def_readonly("V", &Simulation::V)
       .def_readonly("size", &Simulation::size)
       .def_readonly("dt", &Simulation::dt);
@@ -54,4 +55,50 @@ PYBIND11_MODULE(grid, m)
       .def_readonly("L2", &Coupled::L2)
       .def_readonly("M", &Coupled::M)
       .def_readonly("k", &Coupled::k);
+
+  py::class_<GeneratorParams>(m, "GeneratorParams")
+      .def(py::init<>())
+      .def_readwrite("Vp0", &GeneratorParams::Vp0)
+      .def_readwrite("S_base", &GeneratorParams::S_base)
+      .def_readwrite("H", &GeneratorParams::H)
+      .def_readwrite("D", &GeneratorParams::D)
+      .def_readwrite("f0", &GeneratorParams::f0)
+      .def_readwrite("T_R", &GeneratorParams::T_R)
+      .def_readwrite("T_A", &GeneratorParams::T_A)
+      .def_readwrite("K_A", &GeneratorParams::K_A)
+      .def_readwrite("K_I", &GeneratorParams::K_I)
+      .def_readwrite("AVR_I_T", &GeneratorParams::AVR_I_T)
+      .def_readwrite("AVR_loop_period", &GeneratorParams::AVR_loop_period)
+      .def_readwrite("V_ref", &GeneratorParams::V_ref)
+      .def_readwrite("P_set", &GeneratorParams::P_set)
+      .def_readwrite("is_slack", &GeneratorParams::is_slack);
+
+  py::class_<SteamTurbineParams>(m, "SteamTurbineParams")
+      .def(py::init<>())
+      .def_readwrite("T_g", &SteamTurbineParams::T_g)
+      .def_readwrite("T_t", &SteamTurbineParams::T_t)
+      .def_readwrite("R_droop", &SteamTurbineParams::R_droop)
+      .def_readwrite("r_open", &SteamTurbineParams::r_open)
+      .def_readwrite("r_close", &SteamTurbineParams::r_close)
+      .def_readwrite("min_P", &SteamTurbineParams::min_P)
+      .def_readwrite("max_P", &SteamTurbineParams::max_P);
+
+  py::class_<IdealGenerator, std::shared_ptr<IdealGenerator>>(m, "IdealGenerator")
+      .def(py::init<int, int, int, int, int, int, int, std::shared_ptr<Simulation>, const GeneratorParams &, const SteamTurbineParams &>(),
+           py::arg("node_GND"), py::arg("node_A"), py::arg("node_B"), py::arg("node_C"),
+           py::arg("node_mon_A"), py::arg("node_mon_B"), py::arg("node_mon_C"), py::arg("simulation"),
+           py::arg("params") = GeneratorParams(), py::arg("turbine") = SteamTurbineParams())
+      .def_readonly("node_MNA_A", &IdealGenerator::node_MNA_A)
+      .def_readonly("node_MNA_B", &IdealGenerator::node_MNA_B)
+      .def_readonly("node_MNA_C", &IdealGenerator::node_MNA_C)
+      .def_property_readonly("omega", &IdealGenerator::omega)
+      .def_property_readonly("frequency", &IdealGenerator::frequency)
+      .def_property_readonly("theta", &IdealGenerator::theta)
+      .def_property_readonly("P_e", &IdealGenerator::P_e)
+      .def_property_readonly("P_m", &IdealGenerator::P_m)
+      .def_property_readonly("Vp", &IdealGenerator::Vp)
+      .def_property_readonly("V_terminal", &IdealGenerator::V_terminal)
+      .def("current", &IdealGenerator::current, py::arg("phase"))
+      .def_property("V_ref", &IdealGenerator::get_V_ref, &IdealGenerator::set_V_ref)
+      .def_property("P_ref", &IdealGenerator::get_P_ref, &IdealGenerator::set_P_ref);
 }

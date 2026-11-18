@@ -7,6 +7,60 @@ const double INF = 1e6;
 // the conductances (and the matrix condition number) explode; k = 1 is singular.
 const double MAX_COUPLING = 0.9999;
 
+// Dense LU with partial pivoting (row-major), used only by Simulation::initialize on small systems.
+template <typename T>
+struct DenseLU
+{
+  int n;
+  std::vector<T> a;
+  std::vector<int> piv;
+
+  // Throws if a pivot is at most rel_tol times the largest entry (rel_tol = 0: only exact zeros)
+  DenseLU(std::vector<T> A, int n, double rel_tol = 0) : n(n), a(std::move(A)), piv(n)
+  {
+    double scale = 0;
+    for (auto &x : a)
+      scale = std::max(scale, (double)std::abs(x));
+    for (int k = 0; k < n; k++)
+    {
+      int p = k;
+      for (int i = k + 1; i < n; i++)
+        if (std::abs(a[i * n + k]) > std::abs(a[p * n + k]))
+          p = i;
+      if (!(std::abs(a[p * n + k]) > rel_tol * scale))
+        throw std::runtime_error("DenseLU: singular matrix");
+      piv[k] = p;
+      if (p != k)
+        for (int j = 0; j < n; j++)
+          std::swap(a[k * n + j], a[p * n + j]);
+      for (int i = k + 1; i < n; i++)
+      {
+        const T f = a[i * n + k] /= a[k * n + k];
+        if (f == T(0))
+          continue;
+        for (int j = k + 1; j < n; j++)
+          a[i * n + j] -= f * a[k * n + j];
+      }
+    }
+  }
+
+  std::vector<T> solve(std::vector<T> b) const
+  {
+    for (int k = 0; k < n; k++)
+      std::swap(b[k], b[piv[k]]);
+    for (int i = 0; i < n; i++)
+      for (int j = 0; j < i; j++)
+        b[i] -= a[i * n + j] * b[j];
+    for (int i = n - 1; i >= 0; i--)
+    {
+      for (int j = i + 1; j < n; j++)
+        b[i] -= a[i * n + j] * b[j];
+      b[i] /= a[i * n + i];
+    }
+    return b;
+  }
+};
+
 struct Simulation
 {
   struct _Component
@@ -182,6 +236,147 @@ struct Simulation
     }
   };
 
+  struct _IdealGenerator;
+
+  // Turbine + governor: turns the speed error into mechanical power, in pu of the generator's S_base
+  struct Governor
+  {
+    virtual ~Governor() = default;
+    // Advances the governor by dt seconds and returns the mechanical power P_m (pu)
+    virtual double get_power(_IdealGenerator *generator, double dt) = 0;
+    // Puts the governor in the steady state that delivers P (pu) at nominal speed
+    virtual void initialize(double P) = 0;
+  };
+
+  // Three-phase synchronous machine, classical model: an ideal EMF (3 auxiliary MNA rows) whose angle follows
+  // the swing equation and whose amplitude follows the AVR. The machine's own R_a + L'd is NOT included:
+  // connect it externally between node_A/B/C (the EMF) and the terminals, and point node_mon_* at the terminals.
+  struct _IdealGenerator : public _Component
+  {
+    double Vp0;    // base peak phase voltage (V); the EMF amplitude is Vp0 * Vp
+    double S_base; // rated three-phase power (VA), base for P and torque
+    double H, D;   // inertia constant (s), damping (pu power per pu speed)
+    double theta = 0;
+    double omega = 1;                       // rotor speed, pu
+    double omega0 = 2 * M_PI * 60;          // nominal speed, rad/s
+    int node_GND, node_A, node_B, node_C;   // 3-phase EMF
+    int node_mon_A, node_mon_B, node_mon_C; // terminals monitored by the AVR
+    int node_MNA_A, node_MNA_B, node_MNA_C; // 3 auxiliary rows (their unknowns are the currents INTO the source)
+    int AVR_loop_period = 1;                // run the AVR and governor every AVR_loop_period'th step
+    int AVR_loop_time = 0;
+    double tau_m = 0, tau_e = 0;
+    double P_e = 0; // pu air-gap power of the last step (readout)
+    double Vp = 1;
+    double Vp_mon = 1; // in pu
+    double V_ref = 1;  // terminal setpoint (pu), used by Simulation::initialize
+    double AVR_I = 0;
+    double AVR_I_weight = 0;
+    double AVR_I_T; // Time for averaging the I term
+    // minimum and maximum voltage (pu) which can be output by the system
+    double V_min = 0.1;
+    double V_max = 2;
+
+    double T_R;      // time for averaging stator voltage
+    double T_A, K_A; // response constants
+    double Efd0 = 1; // Initial EMF for zero error when no load SET EQUAL TO INITIAL VALUE OF Vp
+
+    double P_set = 0;      // scheduled power (pu) used by Simulation::initialize; ignored for a slack machine
+    bool is_slack = false; // initialize() keeps a slack machine's angle at 0 and lets its power float
+
+    std::unique_ptr<Governor> governor;
+
+    void add_mat(std::map<std::pair<int, int>, double> &matrix)
+    {
+      matrix[{node_MNA_A, node_A}] += 1;
+      matrix[{node_MNA_A, node_GND}] += -1;
+      matrix[{node_MNA_B, node_B}] += 1;
+      matrix[{node_MNA_B, node_GND}] += -1;
+      matrix[{node_MNA_C, node_C}] += 1;
+      matrix[{node_MNA_C, node_GND}] += -1;
+
+      matrix[{node_A, node_MNA_A}] += 1;
+      matrix[{node_GND, node_MNA_A}] += -1;
+      matrix[{node_B, node_MNA_B}] += 1;
+      matrix[{node_GND, node_MNA_B}] += -1;
+      matrix[{node_C, node_MNA_C}] += 1;
+      matrix[{node_GND, node_MNA_C}] += -1;
+    }
+
+    void compute(Simulation *simulation)
+    {
+      double V_A, V_B, V_C; // calculation here!
+      V_A = simulation->V[node_A] - simulation->V[node_GND];
+      V_B = simulation->V[node_B] - simulation->V[node_GND];
+      V_C = simulation->V[node_C] - simulation->V[node_GND];
+      double I_A = -simulation->V[node_MNA_A];
+      double I_B = -simulation->V[node_MNA_B];
+      double I_C = -simulation->V[node_MNA_C];
+      const double P = V_A * I_A + V_B * I_B + V_C * I_C;
+      tau_e = P / (S_base * omega);
+
+      double V_mon_A = simulation->V[node_mon_A];
+      double V_mon_B = simulation->V[node_mon_B];
+      double V_mon_C = simulation->V[node_mon_C];
+
+      Vp_mon += simulation->dt / T_R * (std::sqrt((V_mon_A * V_mon_A + V_mon_B * V_mon_B + V_mon_C * V_mon_C) * 2.0 / 3.0) / Vp0 - Vp_mon); // pu
+      AVR_I += simulation->dt / AVR_I_T * (V_ref - Vp_mon);
+
+      if (++AVR_loop_time >= AVR_loop_period)
+      {
+        AVR_loop_time = 0;
+
+        // AVR loop part (basic PI term)
+        Vp += (simulation->dt * AVR_loop_period) / T_A * (Efd0 + K_A * (V_ref - Vp_mon) + AVR_I * AVR_I_weight + -Vp);
+        Vp = std::clamp(Vp, V_min, V_max);
+
+        // Governor part
+        tau_m = governor->get_power(this, simulation->dt * AVR_loop_period) / (omega);
+      }
+
+      omega += simulation->dt / (2 * H) * (tau_m - tau_e - D * (omega - 1));
+      theta += omega * omega0 * simulation->dt;
+
+      V_A = Vp0 * Vp * sin(theta);
+      V_B = Vp0 * Vp * sin(theta - 2 * M_PI / 3);
+      V_C = Vp0 * Vp * sin(theta - 4 * M_PI / 3);
+
+      simulation->I_hist[node_MNA_A] = V_A;
+      simulation->I_hist[node_MNA_B] = V_B;
+      simulation->I_hist[node_MNA_C] = V_C;
+    }
+  };
+
+  // Simplified IEEE TGOV1: droop on the speed error, valve servo lag with rate and position limits, steam chest lag
+  struct SteamTurbine : public Governor
+  {
+    double P_m = 0;                   // mechanical output power (pu)
+    double P_v = 0;                   // valve position, as power (pu)
+    double T_g = 0.2;                 // valve servo lag (s)
+    double T_t = 0.3;                 // steam chest lag (s)
+    double R_droop = 0.05;            // droop (pu speed per pu power)
+    double r_close = 1, r_open = 0.1; // maximum valve rates, pu of max_P per second
+    double min_P = 0, max_P = 1;      // valve position limits (pu)
+    double target_P = 0;              // power setpoint at nominal speed (pu), user-configurable
+
+    double get_power(_IdealGenerator *generator, double dt) override
+    {
+      double dPdt = (target_P - (generator->omega - 1) / R_droop - P_v) / T_g;
+      dPdt = std::clamp(dPdt, -r_close * max_P, r_open * max_P);
+      P_v = std::clamp(P_v + dPdt * dt, min_P, max_P);
+
+      P_m += (P_v - P_m) / T_t * dt;
+      return P_m;
+    }
+
+    void initialize(double P) override
+    {
+      if (P < min_P || P > max_P)
+        throw std::runtime_error("SteamTurbine: initial power " + std::to_string(P) + " pu is outside [min_P, max_P] = [" +
+                                 std::to_string(min_P) + ", " + std::to_string(max_P) + "]");
+      target_P = P_v = P_m = P;
+    }
+  };
+
   double dt;
 
   int max_id = 0;
@@ -192,6 +387,7 @@ struct Simulation
   std::vector<_Inductor> inductors;
   std::vector<_Line> lines;
   std::vector<_Coupled> coupled;
+  std::vector<_IdealGenerator> generators;
 
   std::vector<double> V;
   std::vector<double> I_hist;
@@ -244,6 +440,10 @@ struct Simulation
     for (auto &c : coupled)
     {
       c.add_mat(matrix);
+    }
+    for (auto &g : generators)
+    {
+      g.add_mat(matrix);
     }
 
     for (int i = 0; i < size; i++)
@@ -313,9 +513,261 @@ struct Simulation
       l.compute(this);
     }
 
+    // Generators (swing equation, AVR and governor from the previous V; EMF for the new step)
+    for (auto &g : generators)
+    {
+      g.compute(this);
+    }
+
     klu_solve(Symbolic, Numeric, size, 1, I_hist.data(), &Common);
 
     std::swap(I_hist, V);
+  }
+
+  // Puts every state (V, history currents, line buffers, rotor angles, AVRs, governors) on the sinusoidal steady
+  // state of the current network, so the first steps start without a transient.
+  //
+  // Load flow: every generator's AVR holds its V_ref; a non-slack generator delivers P_set; a slack generator keeps
+  // angle 0 and supplies whatever balances the rest (no slack flagged -> the first generator is the slack; each
+  // electrically separate island needs its own slack). Solved by Newton on the generators' EMF amplitudes and angles,
+  // using superposition of one phasor solve per generator (the network is linear).
+  //
+  // The phasor admittances use the trapezoidal frequency warping, tan(w dt / 2) in place of w dt / 2, so the result
+  // is the exact steady state of the DISCRETE simulation. Batteries are treated as their (DC) conductance only:
+  // their DC operating point is not initialised. Throws if the network is singular or the load flow does not converge.
+  void initialize(int max_iter = 50, double tol = 1e-9)
+  {
+    using cd = std::complex<double>;
+    const int n = size;
+    const int ng = generators.size();
+    V.assign(n, 0);
+    I_hist.assign(n, 0);
+
+    const double w0 = ng ? generators[0].omega0 : 2 * M_PI * 60;
+    for (auto &g : generators)
+      if (g.omega0 != w0)
+        throw std::runtime_error("initialize: all generators must share the same nominal frequency");
+    const cd jt(0, std::tan(w0 * dt / 2)); // trapezoidal s -> j (2/dt) tan(w dt / 2), times dt / 2
+
+    // Phasor MNA matrix, same stamps and EPS diagonal as build_matrix
+    std::vector<cd> A((size_t)n * n, 0);
+    auto add_scaled = [&](auto &component, cd scale)
+    {
+      std::map<std::pair<int, int>, double> m;
+      component.add_mat(m);
+      for (auto &[ij, v] : m)
+        A[(size_t)ij.first * n + ij.second] += v * scale;
+    };
+    for (auto &r : resistors)
+      add_scaled(r, 1);
+    for (auto &b : batteries)
+      add_scaled(b, 1);
+    for (auto &c : capacitors)
+      add_scaled(c, jt); // jwC = (2C/dt) * j tan(w dt / 2)
+    for (auto &l : inductors)
+      add_scaled(l, 1.0 / jt); // 1/(jwL) = (dt/2L) / (j tan(w dt / 2))
+    for (auto &c : coupled)
+      add_scaled(c, 1.0 / jt);
+    for (auto &g : generators)
+      add_scaled(g, 1);
+    // Lossless line with delay d*dt, from the Bergeron recursion: Y = G/(1-a^2) [[1+a^2, -2a], [-2a, 1+a^2]], a = e^{-jwd dt}
+    auto line_y = [&](const _Line &l, cd &y_self, cd &y_mut)
+    {
+      const cd a = std::exp(cd(0, -w0 * l.delay * dt));
+      const cd den = 1.0 - a * a;
+      if (std::abs(den) < 1e-9)
+        throw std::runtime_error("initialize: a line is a whole number of half wavelengths long (resonant)");
+      y_self = l.G * (1.0 + a * a) / den;
+      y_mut = -2.0 * l.G * a / den;
+    };
+    for (auto &l : lines)
+    {
+      cd ys, ym;
+      line_y(l, ys, ym);
+      A[(size_t)l.node_A * n + l.node_A] += ys;
+      A[(size_t)l.node_B * n + l.node_B] += ys;
+      A[(size_t)l.node_A * n + l.node_B] += ym;
+      A[(size_t)l.node_B * n + l.node_A] += ym;
+    }
+    for (int i = 0; i < n; i++)
+      A[(size_t)i * n + i] += EPS;
+
+    const DenseLU<cd> lu(std::move(A), n);
+
+    // Unit responses: generator k's EMF at amplitude Vp0 (Vp = 1), angle 0, all others zero.
+    // Phasor convention: x(t) = Im(X e^{jwt}), so the phase-A EMF Vp0 Vp sin(wt + delta) is Vp0 Vp e^{j delta}.
+    std::vector<std::vector<cd>> unit(ng);
+    for (int k = 0; k < ng; k++)
+    {
+      const auto &g = generators[k];
+      std::vector<cd> b(n, 0);
+      const int aux[3] = {g.node_MNA_A, g.node_MNA_B, g.node_MNA_C};
+      for (int p = 0; p < 3; p++)
+        b[aux[p]] += g.Vp0 * std::exp(cd(0, -p * 2 * M_PI / 3));
+      unit[k] = lu.solve(b);
+    }
+
+    // Unknowns: Vp of every generator, then the angle of every non-slack one
+    int slack_count = 0;
+    for (auto &g : generators)
+      slack_count += g.is_slack;
+    std::vector<bool> slack(ng);
+    for (int k = 0; k < ng; k++)
+      slack[k] = slack_count ? generators[k].is_slack : k == 0;
+    std::vector<int> angle_index(ng, -1);
+    int m = ng;
+    for (int k = 0; k < ng; k++)
+      if (!slack[k])
+        angle_index[k] = m++;
+
+    auto superpose = [&](const std::vector<double> &u)
+    {
+      std::vector<cd> X(n, 0);
+      for (int k = 0; k < ng; k++)
+      {
+        const cd c = u[k] * std::exp(cd(0, angle_index[k] < 0 ? 0.0 : u[angle_index[k]]));
+        for (int i = 0; i < n; i++)
+          X[i] += c * unit[k][i];
+      }
+      return X;
+    };
+    // Monitored terminal amplitude (pu of Vp0; RMS over the phases, = the peak for a balanced set) and air-gap power (pu)
+    auto terminal = [&](const _IdealGenerator &g, const std::vector<cd> &X)
+    {
+      const int mon[3] = {g.node_mon_A, g.node_mon_B, g.node_mon_C};
+      double s = 0;
+      for (int p = 0; p < 3; p++)
+        s += std::norm(X[mon[p]] - X[g.node_GND]);
+      return std::sqrt(s / 3) / g.Vp0;
+    };
+    auto power = [&](const _IdealGenerator &g, const std::vector<cd> &X)
+    {
+      const int node[3] = {g.node_A, g.node_B, g.node_C};
+      const int aux[3] = {g.node_MNA_A, g.node_MNA_B, g.node_MNA_C};
+      double P = 0;
+      for (int p = 0; p < 3; p++)
+        P += 0.5 * std::real((X[node[p]] - X[g.node_GND]) * std::conj(-X[aux[p]]));
+      return P / g.S_base;
+    };
+    auto residual = [&](const std::vector<double> &u)
+    {
+      const auto X = superpose(u);
+      std::vector<double> F(m);
+      for (int k = 0; k < ng; k++)
+      {
+        F[k] = terminal(generators[k], X) - generators[k].V_ref;
+        if (!slack[k])
+          F[angle_index[k]] = power(generators[k], X) - generators[k].P_set;
+      }
+      return F;
+    };
+    auto norm_inf = [](const std::vector<double> &F)
+    {
+      double r = 0;
+      for (double f : F)
+        r = std::max(r, std::abs(f));
+      return r;
+    };
+
+    std::vector<double> u(m, 0);
+    for (int k = 0; k < ng; k++)
+      u[k] = generators[k].V_ref;
+    auto F = residual(u);
+    for (int it = 0; norm_inf(F) > tol; it++)
+    {
+      if (it >= max_iter)
+        throw std::runtime_error("initialize: load flow did not converge (P_set / V_ref infeasible for this network?)");
+      // Forward-difference Jacobian
+      std::vector<double> J((size_t)m * m);
+      for (int j = 0; j < m; j++)
+      {
+        auto up = u;
+        const double h = 1e-7 * std::max(1.0, std::abs(u[j]));
+        up[j] += h;
+        const auto Fp = residual(up);
+        for (int i = 0; i < m; i++)
+          J[(size_t)i * m + j] = (Fp[i] - F[i]) / h;
+      }
+      std::vector<double> step;
+      try
+      {
+        step = DenseLU<double>(std::move(J), m, 1e-12).solve(F);
+      }
+      catch (const std::runtime_error &)
+      {
+        throw std::runtime_error("initialize: singular load-flow Jacobian (does every island have a slack generator?)");
+      }
+      // Backtracking: halve the Newton step until the residual decreases
+      double alpha = 1;
+      std::vector<double> u_new(m);
+      std::vector<double> F_new;
+      for (int tries = 0;; tries++)
+      {
+        for (int i = 0; i < m; i++)
+          u_new[i] = u[i] - alpha * step[i];
+        F_new = residual(u_new);
+        if (norm_inf(F_new) < norm_inf(F) || tries >= 30)
+          break;
+        alpha /= 2;
+      }
+      u = u_new;
+      F = F_new;
+    }
+
+    // Time-domain states at t = 0 (the "previous" solution of the first step)
+    const auto X = superpose(u);
+    for (int i = 0; i < n; i++)
+      V[i] = X[i].imag();
+
+    // History currents J = G v - i (i = branch current A -> B), same for capacitors, inductors and coupled windings
+    for (auto &c : capacitors)
+    {
+      const cd v = X[c.node_A] - X[c.node_B];
+      c.I_hist = c.G * v.imag() - (c.G * jt * v).imag();
+    }
+    for (auto &l : inductors)
+    {
+      const cd v = X[l.node_A] - X[l.node_B];
+      l.I_hist = l.G * v.imag() - (l.G / jt * v).imag();
+    }
+    for (auto &c : coupled)
+    {
+      const double det = c.R1 * c.R2 - c.Rm * c.Rm;
+      const double y11 = c.R2 / det, y12 = -c.Rm / det, y22 = c.R1 / det;
+      const cd v1 = X[c.node_A] - X[c.node_B], v2 = X[c.node_C] - X[c.node_D];
+      const cd i1 = (y11 * v1 + y12 * v2) / jt, i2 = (y12 * v1 + y22 * v2) / jt;
+      c.I_hist_1 = y11 * v1.imag() + y12 * v2.imag() - i1.imag();
+      c.I_hist_2 = y12 * v1.imag() + y22 * v2.imag() - i2.imag();
+    }
+    // Line buffers: slot k holds the injection at time k*dt; the injection phasor is G V - I (I = current into the line)
+    for (auto &l : lines)
+    {
+      cd ys, ym;
+      line_y(l, ys, ym);
+      const cd JA = l.G * X[l.node_A] - (ys * X[l.node_A] + ym * X[l.node_B]);
+      const cd JB = l.G * X[l.node_B] - (ys * X[l.node_B] + ym * X[l.node_A]);
+      for (int k = 0; k < l.delay; k++)
+      {
+        const cd rot = std::exp(cd(0, w0 * k * dt));
+        l.I_hist_B_to_A[k] = (JA * rot).imag();
+        l.I_hist_A_to_B[k] = (JB * rot).imag();
+      }
+      l.idx = 0;
+    }
+    for (int k = 0; k < ng; k++)
+    {
+      auto &g = generators[k];
+      const double P = power(g, X);
+      g.governor->initialize(P);
+      g.Vp = u[k];
+      g.Efd0 = u[k];
+      g.AVR_I = 0;
+      g.AVR_loop_time = 0;
+      g.Vp_mon = terminal(g, X);
+      g.omega = 1;
+      g.theta = angle_index[k] < 0 ? 0 : u[angle_index[k]];
+      g.P_e = g.tau_e = g.tau_m = P;
+    }
   }
 
   Simulation(double dt = 1e-3, int initial_alloc = 10)
@@ -662,4 +1114,181 @@ struct Coupled
     simulation->coupled.pop_back();
     simulation->modified = true;
   }
+};
+
+// Parameters of IdealGenerator (all per-unit values are on the generator's own Vp0 / S_base)
+struct GeneratorParams
+{
+  double Vp0 = 1;          // base peak phase voltage (V)
+  double S_base = 1;       // rated three-phase power (VA)
+  double H = 5;            // inertia constant (s)
+  double D = 1;            // damping (pu power per pu speed)
+  double f0 = 60;          // nominal frequency (Hz)
+  double T_R = 0.02;       // AVR measurement filter (s)
+  double T_A = 0.05;       // exciter lag (s)
+  double K_A = 5;          // AVR proportional gain
+  double K_I = 2;          // AVR integral weight (AVR_I_weight)
+  double AVR_I_T = 1;      // AVR integral time (s): AVR_I grows by err * dt / AVR_I_T; effective gain K_I / AVR_I_T (1/s)
+  int AVR_loop_period = 1; // AVR and governor run every this many steps
+  double V_ref = 1;        // terminal voltage setpoint (pu)
+  double P_set = 0;        // scheduled power (pu); also the governor setpoint before initialize()
+  bool is_slack = false;   // see Simulation::initialize
+};
+
+// Parameters of the steam turbine governor (pu of the generator's S_base)
+struct SteamTurbineParams
+{
+  double T_g = 0.2; // valve servo lag (s)
+  double T_t = 0.3; // steam chest lag (s)
+  double R_droop = 0.05;
+  double r_open = 0.1; // valve opening rate, pu of max_P per second
+  double r_close = 1;  // valve closing rate
+  double min_P = 0;
+  double max_P = 1;
+};
+
+// Three-phase synchronous generator with a steam turbine governor. The EMF sits between node_GND and
+// node_A/B/C; the machine's internal R_a + L'd must be added externally (e.g. a Resistor and an Inductor per phase)
+// between node_A/B/C and the terminals node_mon_A/B/C, which the AVR regulates.
+// Call Simulation::initialize() after building the network to start from steady state.
+struct IdealGenerator
+{
+  std::shared_ptr<Simulation> simulation;
+
+  int node_GND, node_A, node_B, node_C;
+  int node_mon_A, node_mon_B, node_mon_C;
+  int node_MNA_A, node_MNA_B, node_MNA_C;
+  int id;
+
+  IdealGenerator(int node_GND, int node_A, int node_B, int node_C, int node_mon_A, int node_mon_B, int node_mon_C,
+                 std::shared_ptr<Simulation> simulation, const GeneratorParams &p = {}, const SteamTurbineParams &t = {})
+  {
+    if (!(p.Vp0 > 0) || !(p.S_base > 0) || !(p.H > 0) || !(p.f0 > 0))
+      throw std::invalid_argument("IdealGenerator: Vp0, S_base, H and f0 must be positive");
+    if (p.AVR_loop_period < 1)
+      throw std::invalid_argument("IdealGenerator: AVR_loop_period must be at least 1");
+    if (!(p.AVR_I_T > 0) || !(p.T_R > 0) || !(p.T_A > 0))
+      throw std::invalid_argument("IdealGenerator: AVR_I_T, T_R and T_A must be positive");
+    if (!(t.R_droop > 0) || !(t.min_P <= t.max_P) || !(t.r_open > 0) || !(t.r_close > 0))
+      throw std::invalid_argument("IdealGenerator: R_droop, r_open and r_close must be positive and min_P <= max_P");
+
+    this->node_GND = node_GND;
+    this->node_A = node_A;
+    this->node_B = node_B;
+    this->node_C = node_C;
+    this->node_mon_A = node_mon_A;
+    this->node_mon_B = node_mon_B;
+    this->node_mon_C = node_mon_C;
+    this->simulation = simulation;
+    // Allocate the auxiliary rows before taking a reference into the vector
+    this->node_MNA_A = simulation->get_node();
+    this->node_MNA_B = simulation->get_node();
+    this->node_MNA_C = simulation->get_node();
+    this->id = ++simulation->max_id;
+
+    auto governor = std::make_unique<Simulation::SteamTurbine>();
+    governor->T_g = t.T_g;
+    governor->T_t = t.T_t;
+    governor->R_droop = t.R_droop;
+    governor->r_open = t.r_open;
+    governor->r_close = t.r_close;
+    governor->min_P = t.min_P;
+    governor->max_P = t.max_P;
+    governor->initialize(p.P_set);
+
+    simulation->generators.emplace_back();
+    auto &g = simulation->generators.back();
+    g.id = this->id;
+    g.node_GND = node_GND;
+    g.node_A = node_A;
+    g.node_B = node_B;
+    g.node_C = node_C;
+    g.node_mon_A = node_mon_A;
+    g.node_mon_B = node_mon_B;
+    g.node_mon_C = node_mon_C;
+    g.node_MNA_A = node_MNA_A;
+    g.node_MNA_B = node_MNA_B;
+    g.node_MNA_C = node_MNA_C;
+    g.Vp0 = p.Vp0;
+    g.S_base = p.S_base;
+    g.H = p.H;
+    g.D = p.D;
+    g.omega0 = 2 * M_PI * p.f0;
+    g.T_R = p.T_R;
+    g.T_A = p.T_A;
+    g.K_A = p.K_A;
+    g.AVR_I_weight = p.K_I;
+    g.AVR_I_T = p.AVR_I_T;
+    g.AVR_loop_period = p.AVR_loop_period;
+    g.V_ref = p.V_ref;
+    g.Vp = g.Efd0 = g.Vp_mon = p.V_ref;
+    g.P_set = p.P_set;
+    g.is_slack = p.is_slack;
+    g.tau_m = p.P_set;
+    g.governor = std::move(governor);
+    simulation->modified = true;
+  }
+
+  IdealGenerator(const IdealGenerator &) = delete;
+  IdealGenerator &operator=(const IdealGenerator &) = delete;
+
+  ~IdealGenerator()
+  {
+    for (int i = 0; i < simulation->generators.size(); i++)
+    {
+      if (simulation->generators[i].id == id)
+      {
+        std::swap(simulation->generators[i], simulation->generators.back());
+        break;
+      }
+    }
+    assert(simulation->generators.back().id == id);
+    simulation->generators.pop_back();
+    for (int node : {node_MNA_A, node_MNA_B, node_MNA_C})
+    {
+      simulation->V[node] = 0;
+      simulation->free_node.push(node);
+    }
+    simulation->modified = true;
+  }
+
+  Simulation::_IdealGenerator &state() const
+  {
+    for (auto &g : simulation->generators)
+      if (g.id == id)
+        return g;
+    throw std::logic_error("IdealGenerator: not found in its simulation");
+  }
+
+  double omega() const { return state().omega; }                                   // pu speed
+  double frequency() const { return state().omega * state().omega0 / (2 * M_PI); } // Hz
+  double theta() const { return state().theta; }                                   // rad
+  // pu air-gap power from the last solve (EMF times delivered current)
+  double P_e() const
+  {
+    const auto &g = state();
+    const auto &V = simulation->V;
+    const int node[3] = {g.node_A, g.node_B, g.node_C};
+    const int aux[3] = {g.node_MNA_A, g.node_MNA_B, g.node_MNA_C};
+    double P = 0;
+    for (int k = 0; k < 3; k++)
+      P += (V[node[k]] - V[g.node_GND]) * -V[aux[k]];
+    return P / g.S_base;
+  }
+  double P_m() const { return state().tau_m * state().omega; } // pu mechanical power
+  double Vp() const { return state().Vp; }                     // pu EMF amplitude
+  double V_terminal() const { return state().Vp_mon; }         // pu filtered terminal amplitude
+  // Current delivered by the EMF on phase 0, 1 or 2 (A)
+  double current(int phase) const
+  {
+    const int aux[3] = {node_MNA_A, node_MNA_B, node_MNA_C};
+    if (phase < 0 || phase > 2)
+      throw std::out_of_range("IdealGenerator::current: phase must be 0, 1 or 2");
+    return -simulation->V[aux[phase]];
+  }
+
+  double get_V_ref() const { return state().V_ref; }
+  void set_V_ref(double V_ref) { state().V_ref = V_ref; }
+  double get_P_ref() const { return dynamic_cast<Simulation::SteamTurbine &>(*state().governor).target_P; }
+  void set_P_ref(double P) { dynamic_cast<Simulation::SteamTurbine &>(*state().governor).target_P = P; }
 };
