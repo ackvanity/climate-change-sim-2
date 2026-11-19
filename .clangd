@@ -1,0 +1,40 @@
+# Relative -I paths resolve against the directory of the file being edited
+# (there is no compile_commands.json), so each project gets its own fragment.
+CompileFlags:
+  Compiler: /usr/bin/g++
+  Add: [--std=c++20]
+Diagnostics:
+  UnusedIncludes: None
+---
+If:
+  PathMatch: compute/grid/.*
+CompileFlags:
+  Add:
+    - -I/usr/include/python3.10
+    - -I../../dependencies/pybind11/include
+    - -I../../dependencies/mp-units/src/core/include
+    - -I../../dependencies/mp-units/src/systems/include
+    - -I../../dependencies/SuiteSparse/KLU/Include
+    - -I../../dependencies/SuiteSparse/AMD/Include
+    - -I../../dependencies/SuiteSparse/COLAMD/Include
+    - -I../../dependencies/SuiteSparse/BTF/Include
+    - -I../../dependencies/SuiteSparse/SuiteSparse_config
+    - -DNCHOLMOD
+---
+If:
+  PathMatch: compute/(greenhouse|urban)/.*
+CompileFlags:
+  Add:
+    - -I../../dependencies/eigen
+    - -I../../dependencies/LBFGSpp/include
+    - -I../../dependencies/cpp-terminal
+    - -I../../dependencies/tqdm
+    - -I../../dependencies/nanobench/src/include
+    - -I../greenhouse
+---
+If:
+  PathMatch: interface/.*
+CompileFlags:
+  Add:
+    - -I../../../dependencies/eigen
+    - -I../../../compute/greenhouse

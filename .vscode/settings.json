@@ -11,6 +11,14 @@
     "editor.formatOnSaveMode": "file"
   },
   "[cpp]": {
-    "editor.defaultFormatter": "ms-vscode.cpptools"
-  }
+    "editor.defaultFormatter": "llvm-vs-code-extensions.vscode-clangd"
+  },
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "C_Cpp.autocomplete": "disabled",
+  "C_Cpp.errorSquiggles": "disabled",
+  "clangd.arguments": [
+    "--background-index",
+    "--header-insertion=never",
+    "--query-driver=/usr/bin/g++*,/usr/bin/gcc*"
+  ]
 }
