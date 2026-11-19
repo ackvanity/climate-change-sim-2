@@ -47,6 +47,10 @@ inline Frequency to_frequency(AngularFrequency w) {
   return 1 / isq::period_duration(FULL_CYCLE / w);
 }
 
+// Grid nominal speed
+const AngularFrequency omega0 =
+    2 * M_PI * 60 * unit::rad / unit::s; // nominal speed, rad/s
+
 // Dense LU with partial pivoting (row-major), used only by
 // Simulation::initialize on small systems.
 template <typename T> struct DenseLU {
@@ -286,6 +290,27 @@ struct Simulation {
     virtual void initialize(double P) = 0;
   };
 
+  // hoisted data for control loops
+  struct _IdealGeneratorHoisted {
+    std::unique_ptr<Governor> governor;
+
+    Time T_A;               // response constant
+    quantity<one> K_A;      // response constant
+    quantity<one> Efd0 = 1; // Initial EMF for zero error when no load SET EQUAL
+                            // TO INITIAL VALUE OF Vp
+
+    // minimum and maximum voltage (pu) which can be output by the system
+    quantity<one> V_min = 0.1;
+    quantity<one> V_max = 2;
+    double AVR_I_weight = 0;
+
+    bool is_slack = false; // initialize() keeps a slack machine's angle at 0
+                           // and lets its power float
+
+    double P_set = 0; // scheduled power (pu) used by Simulation::initialize;
+                      // ignored for a slack machine
+  };
+
   // Three-phase synchronous machine, classical model: an ideal EMF (3 auxiliary
   // MNA rows) whose angle follows the swing equation and whose amplitude
   // follows the AVR. The machine's own R_a + L'd is NOT included: connect it
@@ -294,19 +319,18 @@ struct Simulation {
   struct _IdealGenerator : public _Component {
     Voltage Vp0;  // base peak phase voltage (V); the EMF amplitude is Vp0 * Vp
     Power S_base; // rated three-phase power (VA), base for P and torque
-    Time H;       // inertia constant (s)
-    quantity<one> D; // damping (pu power per pu speed)
+    double H_ratio; // H=inertia constant (s), this is simulation->dt / (2 * H)
+    quantity<one>
+        H_D_ratio; // damping (pu power per pu speed), multiplied by H_ratio
     Phase theta = 0 * unit::rad;
-    quantity<one> omega = 1; // rotor speed, pu
-    AngularFrequency omega0 =
-        2 * M_PI * 60 * unit::rad / unit::s; // nominal speed, rad/s
-    int node_GND, node_A, node_B, node_C;    // 3-phase EMF
-    int node_mon_A, node_mon_B, node_mon_C;  // terminals monitored by the AVR
-    int node_MNA_A, node_MNA_B, node_MNA_C;  // 3 auxiliary rows (their unknowns
+    quantity<one> omega = 1;                // rotor speed, pu
+    int node_GND, node_A, node_B, node_C;   // 3-phase EMF
+    int node_mon_A, node_mon_B, node_mon_C; // terminals monitored by the AVR
+    int node_MNA_A, node_MNA_B, node_MNA_C; // 3 auxiliary rows (their unknowns
                                             // are the currents INTO the source)
-    int AVR_loop_period =
+    uint16_t AVR_loop_period =
         1; // run the AVR and governor every AVR_loop_period'th step
-    int AVR_loop_time = 0;
+    uint16_t AVR_loop_time = 0;
     quantity<one> tau_m = 0, tau_e = 0;
     double P_e = 0; // pu air-gap power of the last step (readout)
     quantity<one> Vp = 1;
@@ -314,24 +338,8 @@ struct Simulation {
     quantity<one> V_ref =
         1; // terminal setpoint (pu), used by Simulation::initialize
     quantity<one> AVR_I = 0;
-    double AVR_I_weight = 0;
-    Time AVR_I_T; // Time for averaging the I term
-    // minimum and maximum voltage (pu) which can be output by the system
-    quantity<one> V_min = 0.1;
-    quantity<one> V_max = 2;
-
-    Time T_R;               // time for averaging stator voltage
-    Time T_A;               // response constant
-    quantity<one> K_A;      // response constant
-    quantity<one> Efd0 = 1; // Initial EMF for zero error when no load SET EQUAL
-                            // TO INITIAL VALUE OF Vp
-
-    double P_set = 0; // scheduled power (pu) used by Simulation::initialize;
-                      // ignored for a slack machine
-    bool is_slack = false; // initialize() keeps a slack machine's angle at 0
-                           // and lets its power float
-
-    std::unique_ptr<Governor> governor;
+    double T_R_ratio; // dt / time for averaging stator voltage
+    std::unique_ptr<_IdealGeneratorHoisted> hoisted;
 
     void add_mat(std::map<std::pair<int, int>, Conductance> &matrix) {
       // hack the units because we use MNA
@@ -368,36 +376,38 @@ struct Simulation {
       Voltage V_mon_B = simulation->V[node_mon_B];
       Voltage V_mon_C = simulation->V[node_mon_C];
 
-      Vp_mon += simulation->dt / T_R *
-                (mp_units::sqrt((V_mon_A * V_mon_A + V_mon_B * V_mon_B +
-                                 V_mon_C * V_mon_C) *
-                                2.0 / 3.0) /
-                     Vp0 -
-                 Vp_mon); // pu
-      AVR_I += simulation->dt / AVR_I_T * (V_ref - Vp_mon);
+      Vp_mon +=
+          T_R_ratio * (mp_units::sqrt((V_mon_A * V_mon_A + V_mon_B * V_mon_B +
+                                       V_mon_C * V_mon_C) *
+                                      2.0 / 3.0) /
+                           Vp0 -
+                       Vp_mon); // pu
+      AVR_I += (V_ref - Vp_mon);
 
       if (++AVR_loop_time >= AVR_loop_period) {
         AVR_loop_time = 0;
 
         // AVR loop part (basic PI term)
-        Vp += (simulation->dt * AVR_loop_period) / T_A *
-              (Efd0 + K_A * (V_ref - Vp_mon) + AVR_I * AVR_I_weight + -Vp);
-        Vp = std::clamp(Vp, V_min, V_max);
+        Vp += (simulation->dt * AVR_loop_period) / hoisted->T_A *
+              (hoisted->Efd0 + hoisted->K_A * (V_ref - Vp_mon) +
+               AVR_I * hoisted->AVR_I_weight + -Vp);
+        Vp = std::clamp(Vp, hoisted->V_min, hoisted->V_max);
 
         // Governor part
-        tau_m = governor->get_power(this, simulation->dt * AVR_loop_period) /
+        tau_m = hoisted->governor->get_power(this,
+                                             simulation->dt * AVR_loop_period) /
                 (omega);
       }
 
-      omega += simulation->dt / (2 * H) * (tau_m - tau_e - D * (omega - 1));
+      omega += H_ratio * (tau_m - tau_e) - H_D_ratio * (omega - 1);
       theta += omega * omega0 * simulation->dt;
 
       const double sinx = sin(double(theta / unit::rad));
       const double cosx = cos(double(theta / unit::rad));
 
       V_A = Vp0 * Vp * sinx;
-      V_B = Vp0 * Vp * (sinx - std::sqrt(3) * cosx) / 2.0;
-      V_C = Vp0 * Vp * (sinx + std::sqrt(3) * cosx) / 2.0;
+      V_B = Vp0 * Vp * (-sinx - std::sqrt(3) * cosx) / 2.0;
+      V_C = Vp0 * Vp * (-sinx + std::sqrt(3) * cosx) / 2.0;
 
       simulation->I_hist[node_MNA_A] = V_A.numerical_value_in(unit::V);
       simulation->I_hist[node_MNA_B] = V_B.numerical_value_in(unit::V);
@@ -440,6 +450,8 @@ struct Simulation {
       target_P = P_v = P_m = P;
     }
   };
+
+  struct _Inverter : public _Component {};
 
   Time dt;
 
@@ -595,12 +607,7 @@ struct Simulation {
     const int n = size;
     const int ng = generators.size();
 
-    const AngularFrequency w0 =
-        ng ? generators[0].omega0 : to_angular(60 * unit::Hz);
-    for (auto &g : generators)
-      if (g.omega0 != w0)
-        throw std::runtime_error(
-            "initialize: all generators must share the same nominal frequency");
+    const AngularFrequency w0 = omega0;
     const double wdt =
         (w0 * dt).numerical_value_in(unit::rad); // phase per step
     const cd jt(
@@ -672,10 +679,10 @@ struct Simulation {
     // one
     int slack_count = 0;
     for (auto &g : generators)
-      slack_count += g.is_slack;
+      slack_count += g.hoisted->is_slack;
     std::vector<bool> slack(ng);
     for (int k = 0; k < ng; k++)
-      slack[k] = slack_count ? generators[k].is_slack : k == 0;
+      slack[k] = slack_count ? generators[k].hoisted->is_slack : k == 0;
     std::vector<int> angle_index(ng, -1);
     int m = ng;
     for (int k = 0; k < ng; k++)
@@ -717,7 +724,8 @@ struct Simulation {
       for (int k = 0; k < ng; k++) {
         F[k] = terminal(generators[k], X) - pu(generators[k].V_ref);
         if (!slack[k])
-          F[angle_index[k]] = power(generators[k], X) - generators[k].P_set;
+          F[angle_index[k]] =
+              power(generators[k], X) - generators[k].hoisted->P_set;
       }
       return F;
     };
@@ -774,13 +782,14 @@ struct Simulation {
     // the simulation as it was
     for (int k = 0; k < ng; k++) {
       const auto &g = generators[k];
-      if (u[k] < pu(g.V_min) || u[k] > pu(g.V_max))
+      if (u[k] < pu(g.hoisted->V_min) || u[k] > pu(g.hoisted->V_max))
         throw std::runtime_error("initialize: generator " + std::to_string(k) +
                                  " needs EMF " + std::to_string(u[k]) +
                                  " pu, outside [V_min, V_max] = [" +
-                                 std::to_string(pu(g.V_min)) + ", " +
-                                 std::to_string(pu(g.V_max)) + "]");
-      if (auto *st = dynamic_cast<const SteamTurbine *>(g.governor.get())) {
+                                 std::to_string(pu(g.hoisted->V_min)) + ", " +
+                                 std::to_string(pu(g.hoisted->V_max)) + "]");
+      if (auto *st =
+              dynamic_cast<const SteamTurbine *>(g.hoisted->governor.get())) {
         const double P = power(g, superpose(u));
         if (P < st->min_P || P > st->max_P)
           throw std::runtime_error(
@@ -841,9 +850,9 @@ struct Simulation {
     for (int k = 0; k < ng; k++) {
       auto &g = generators[k];
       const double P = power(g, X);
-      g.governor->initialize(P);
+      g.hoisted->governor->initialize(P);
       g.Vp = u[k] * one;
-      g.Efd0 = u[k] * one;
+      g.hoisted->Efd0 = u[k] * one;
       g.AVR_I = 0 * one;
       g.AVR_loop_time = 0;
       g.Vp_mon = terminal(g, X) * one;
@@ -1319,6 +1328,7 @@ struct IdealGenerator {
 
     simulation->generators.emplace_back();
     auto &g = simulation->generators.back();
+    g.hoisted = std::make_unique<Simulation::_IdealGeneratorHoisted>();
     g.id = this->id;
     g.node_GND = node_GND;
     g.node_A = node_A;
@@ -1332,23 +1342,22 @@ struct IdealGenerator {
     g.node_MNA_C = node_MNA_C;
     g.Vp0 = p.Vp0;
     g.S_base = p.S_base;
-    g.H = p.H;
-    g.D = p.D * one;
-    g.omega0 = to_angular(p.f0);
-    g.T_R = p.T_R;
-    g.T_A = p.T_A;
-    g.K_A = p.K_A * one;
-    g.AVR_I_weight = p.K_I;
-    g.AVR_I_T = p.AVR_I_T;
-    g.V_min = p.V_min * one;
-    g.V_max = p.V_max * one;
+    g.H_ratio = (simulation->dt / (2 * p.H)).numerical_value_in(one);
+    g.H_D_ratio = g.H_ratio * p.D * one;
+    g.T_R_ratio = (simulation->dt / (p.T_R)).numerical_value_in(one);
+    g.hoisted->T_A = p.T_A;
+    g.hoisted->K_A = p.K_A * one;
+    g.hoisted->AVR_I_weight =
+        p.K_I * (simulation->dt / (p.AVR_I_T)).numerical_value_in(one);
+    g.hoisted->V_min = p.V_min * one;
+    g.hoisted->V_max = p.V_max * one;
     g.AVR_loop_period = p.AVR_loop_period;
     g.V_ref = p.V_ref * one;
-    g.Vp = g.Efd0 = g.Vp_mon = p.V_ref * one;
-    g.P_set = p.P_set;
-    g.is_slack = p.is_slack;
+    g.Vp = g.hoisted->Efd0 = g.Vp_mon = p.V_ref * one;
+    g.hoisted->P_set = p.P_set;
+    g.hoisted->is_slack = p.is_slack;
     g.tau_m = p.P_set * one;
-    g.governor = std::move(governor);
+    g.hoisted->governor = std::move(governor);
     simulation->modified = true;
   }
 
@@ -1379,9 +1388,7 @@ struct IdealGenerator {
   }
 
   double omega() const { return pu(state().omega); } // pu speed
-  Frequency frequency() const {
-    return to_frequency(state().omega * state().omega0);
-  }
+  Frequency frequency() const { return to_frequency(state().omega * omega0); }
   Phase theta() const { return state().theta; }
   // pu air-gap power from the last solve (EMF times delivered current)
   double P_e() const {
@@ -1416,14 +1423,15 @@ struct IdealGenerator {
   void set_V_ref(double V_ref) { state().V_ref = V_ref * one; }
   double get_P_ref() const {
     return pu(
-        dynamic_cast<Simulation::SteamTurbine &>(*state().governor).target_P);
+        dynamic_cast<Simulation::SteamTurbine &>(*state().hoisted->governor)
+            .target_P);
   }
   void set_P_ref(double P) {
-    dynamic_cast<Simulation::SteamTurbine &>(*state().governor).target_P =
-        P * one;
+    dynamic_cast<Simulation::SteamTurbine &>(*state().hoisted->governor)
+        .target_P = P * one;
   }
-  double get_V_min() const { return pu(state().V_min); }
-  void set_V_min(double v) { state().V_min = v * one; }
-  double get_V_max() const { return pu(state().V_max); }
-  void set_V_max(double v) { state().V_max = v * one; }
+  double get_V_min() const { return pu(state().hoisted->V_min); }
+  void set_V_min(double v) { state().hoisted->V_min = v * one; }
+  double get_V_max() const { return pu(state().hoisted->V_max); }
+  void set_V_max(double v) { state().hoisted->V_max = v * one; }
 };
