@@ -1,16 +1,25 @@
 // Performance test: a random three-phase network of generators, transmission
 // lines and resistive loads.
 //
-// Build + run (KLU objects come from build_python_binding.sh -> build/*.o):
-//   ./build_python_binding.sh   # once, to compile the KLU objects
-//   ./performance_test.sh [buses] [steps] [seed]
+// Build + run (KLU objects come from build_sparse_suite.sh -> build/*.o):
+//   ./build_sparse_suite.sh   # once, to compile the KLU objects
+//   ./build_script.sh performance_test && ./build/performance_test [buses]
+//   [steps] [seed]
 //
 // Topology: `buses` three-phase buses (3 nodes each) joined by a random
 // spanning tree plus extra random lines (so the grid is connected and has
 // loops). Each edge is three Bergeron lines (one per phase, referenced to the
 // common ground node). A fraction of the buses get a generator (EMF behind
 // R_a + L'd); every other bus gets a wye resistive load.
-#include "compute.cpp"
+#include "components_base.h"
+#include "components_grid.h"
+
+// Keeps every generator at whatever target it already has
+struct HoldPolicy : Policy {
+  Power get_power_setpoint(std::shared_ptr<Bank>, Supplier *supplier) override {
+    return supplier->get_power_target();
+  }
+};
 
 int main(int argc, char **argv) {
   const int n_buses = argc > 1 ? std::atoi(argv[1]) : 50;
@@ -29,24 +38,20 @@ int main(int argc, char **argv) {
   };
 
   const Time dt = 50e-6 * unit::s;
-  auto sim = std::make_shared<Simulation>(dt);
-  const int gnd = sim->get_node();
+  Simulation sim(dt);
+  const int gnd = sim.get_node();
 
   // Base values: 100 kV peak phase voltage, 100 MVA machines
   const Voltage Vp0 = 100e3 * unit::V;
   const Power S_base = 100e6 * unit::W;
 
+  auto t_build0 = clock::now();
+
   // Bus nodes
   std::vector<std::array<int, 3>> bus(n_buses);
   for (auto &b : bus)
     for (int &node : b)
-      node = sim->get_node();
-
-  // Components are RAII handles, so they have to stay alive
-  std::vector<std::unique_ptr<Line>> lines;
-  std::vector<std::unique_ptr<Resistor>> resistors;
-  std::vector<std::unique_ptr<Inductor>> inductors;
-  std::vector<std::unique_ptr<IdealGenerator>> generators;
+      node = sim.get_node();
 
   // Random connected topology: bus i links to a random earlier bus, then extras
   std::set<std::pair<int, int>> edges;
@@ -65,9 +70,9 @@ int main(int argc, char **argv) {
     // 20 - 200 km of line; 1 mH/km, 10 nF/km
     Length len = uniform(20, 200) * 1e3 * unit::m;
     for (int p = 0; p < 3; p++)
-      lines.push_back(std::make_unique<Line>(bus[a][p], bus[b][p], sim,
-                                             1e-6 * unit::H / unit::m * 1.0,
-                                             10e-12 * unit::F / unit::m, len));
+      sim.group<Line>().insert(bus[a][p], bus[b][p],
+                               1e-6 * unit::H / unit::m,
+                               10e-12 * unit::F / unit::m, len);
   }
 
   // Generators on a random subset (at least one), loads on the others
@@ -87,70 +92,59 @@ int main(int argc, char **argv) {
       gp.is_slack = (k == 0);
       std::array<int, 3> emf;
       for (int &node : emf)
-        node = sim->get_node();
+        node = sim.get_node();
       for (int p = 0; p < 3; p++) {
         // R_a = 0.45 ohm, L'd = 59 mH (about 0.003 pu and 0.15 pu)
-        const int mid = sim->get_node();
-        resistors.push_back(
-            std::make_unique<Resistor>(emf[p], mid, sim, 0.45 * unit::ohm));
-        inductors.push_back(
-            std::make_unique<Inductor>(mid, bus[i][p], sim, 59e-3 * unit::H));
+        const int mid = sim.get_node();
+        sim.group<Resistor>().insert(emf[p], mid, 1 / (0.45 * unit::ohm));
+        sim.group<Inductor>().insert(mid, bus[i][p], 59e-3 * unit::H);
       }
-      generators.push_back(std::make_unique<IdealGenerator>(
-          gnd, emf[0], emf[1], emf[2], bus[i][0], bus[i][1], bus[i][2], sim,
-          gp));
+      sim.group<IdealGenerator>().insert(
+          gnd, emf[0], emf[1], emf[2], bus[i][0], bus[i][1], bus[i][2], gp,
+          std::make_unique<SteamTurbine>(SteamTurbineParams{}),
+          std::make_shared<Bank>(1e18 * unit::J, 5e17 * unit::J),
+          std::make_unique<HoldPolicy>());
     } else {
       // wye load: P_phase = Vrms^2 / R with Vrms = Vp / sqrt 2
       const double P_phase = load_per_bus_W * uniform(0.5, 1.5) / 3;
       const double R = 0.5 * 100e3 * 100e3 / P_phase;
       for (int p = 0; p < 3; p++)
-        resistors.push_back(
-            std::make_unique<Resistor>(bus[i][p], gnd, sim, R * unit::ohm));
+        sim.group<Resistor>().insert(bus[i][p], gnd, 1 / (R * unit::ohm));
     }
   }
+  auto t_build1 = clock::now();
 
+  auto &generators = sim.group<IdealGenerator>().components;
   std::printf("buses %d, edges %zu (%zu lines), generators %d, loads %d, "
-              "nodes %d, dt %.0f us, seed %u\n",
-              n_buses, edges.size(), lines.size(), (int)generators.size(),
-              n_buses - (int)generators.size(), sim->size,
-              dt.numerical_value_in(unit::s) * 1e6, seed);
+              "nodes %zu, dt %.0f us, seed %u\n",
+              n_buses, edges.size(), sim.group<Line>().components.size(),
+              (int)generators.size(), n_buses - (int)generators.size(),
+              sim.V.size(), dt.numerical_value_in(unit::s) * 1e6, seed);
+  std::printf("network build (inserts): %.3f s\n",
+              seconds(t_build0, t_build1));
 
-  // initialize() uses dense linear algebra, so it only suits small networks;
-  // otherwise (or if the load flow fails) the run starts from rest, which
-  // costs the same per step.
-  auto t0 = clock::now();
-  if (sim->size > 1500) {
-    std::printf(
-        "initialize skipped (%d nodes; dense solve), starting at rest\n",
-        sim->size);
-  } else {
-    try {
-      sim->initialize();
-    } catch (const std::exception &e) {
-      std::printf("initialize() failed (%s), starting at rest\n", e.what());
-    }
-  }
-  auto t1 = clock::now();
-  std::printf("initialize (load flow): %.3f s\n", seconds(t0, t1));
+  // No initialize(): the run starts from rest, which costs the same per step
+  sim.build_matrix(); // stamps, sort, KLU analyse + factor
+  auto t_matrix = clock::now();
+  std::printf("matrix build (stamp + sort + KLU analyse/factor): %.3f s\n",
+              seconds(t_build1, t_matrix));
 
-  sim->step(); // first step builds and factorises the matrix
+  sim.step();
   auto t2 = clock::now();
-  std::printf("first step (matrix build + KLU analyse/factor): %.3f s, "
-              "%zu nonzeros\n",
-              seconds(t1, t2), sim->Ai.size());
+  std::printf("first step: %.3f ms\n", 1e3 * seconds(t_matrix, t2));
 
   for (int i = 1; i < n_steps; i++)
-    sim->step();
+    sim.step();
   auto t3 = clock::now();
   const double run = seconds(t2, t3);
   std::printf("%d steps: %.3f s, %.2f us/step, %.0f steps/s, %.2fx real time\n",
               n_steps, run, 1e6 * run / n_steps, n_steps / run,
               n_steps * dt.numerical_value_in(unit::s) / run);
 
-  // Sanity: the grid should stay near nominal if the steady state is right
+  // Sanity: the run should stay finite
   double fmin = 1e9, fmax = 0;
   for (auto &g : generators) {
-    const double f = g->frequency().numerical_value_in(unit::Hz);
+    const double f = g.frequency().numerical_value_in(unit::Hz);
     fmin = std::min(fmin, f);
     fmax = std::max(fmax, f);
   }
