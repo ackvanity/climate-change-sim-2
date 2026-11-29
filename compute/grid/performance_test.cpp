@@ -16,7 +16,7 @@
 
 // Keeps every generator at whatever target it already has
 struct HoldPolicy : Policy {
-  Power get_power_setpoint(std::shared_ptr<Bank>, Supplier *supplier) override {
+  Power _get_power_setpoint(std::shared_ptr<Bank>, Supplier *supplier) override {
     return supplier->get_power_target();
   }
 };

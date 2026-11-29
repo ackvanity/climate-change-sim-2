@@ -13,6 +13,15 @@ struct Resistor : public Component {
   Resistor(int node_A, int node_B, Conductance G)
       : node_A(node_A), node_B(node_B), G(G) {}
 
+  SERIALIZABLE(Resistor, "Resistor", 1)
+  explicit Resistor(SerialTag) {}
+  template <class IO> static void serial_fields(IO &io, Resistor &r) {
+    Component::serial_fields(io, r);
+    io("node_A", r.node_A);
+    io("node_B", r.node_B);
+    io("G", r.G);
+  }
+
   void init(Simulation *simulation) {
     simulation->connect_to_node(node_A);
     simulation->connect_to_node(node_B);
@@ -41,6 +50,16 @@ struct Battery : public Component {
 
   Battery(int node_A, int node_B, Voltage V)
       : node_A(node_A), node_B(node_B), V(V) {}
+
+  SERIALIZABLE(Battery, "Battery", 1)
+  explicit Battery(SerialTag) {}
+  template <class IO> static void serial_fields(IO &io, Battery &b) {
+    Component::serial_fields(io, b);
+    io("node_A", b.node_A);
+    io("node_B", b.node_B);
+    io("node_aux", b.node_aux);
+    io("V", b.V);
+  }
 
   void init(Simulation *simulation) {
     simulation->connect_to_node(node_A);
@@ -75,6 +94,16 @@ struct Capacitor : public Component {
   Capacitor(int node_A, int node_B, Capacitance C)
       : node_A(node_A), node_B(node_B), G(2 * C / (1 * unit::s)) {}
 
+  SERIALIZABLE(Capacitor, "Capacitor", 1)
+  explicit Capacitor(SerialTag) {}
+  template <class IO> static void serial_fields(IO &io, Capacitor &c) {
+    Component::serial_fields(io, c);
+    io("node_A", c.node_A);
+    io("node_B", c.node_B);
+    io("G", c.G); // already 2C / dt (set in init)
+    io("I_hist", c.I_hist);
+  }
+
   void init(Simulation *simulation) {
     simulation->connect_to_node(node_A);
     simulation->connect_to_node(node_B);
@@ -108,6 +137,16 @@ struct Inductor : public Component {
 
   Inductor(int node_A, int node_B, Inductance L)
       : node_A(node_A), node_B(node_B), G(1 * unit::s / (2 * L)) {}
+
+  SERIALIZABLE(Inductor, "Inductor", 1)
+  explicit Inductor(SerialTag) {}
+  template <class IO> static void serial_fields(IO &io, Inductor &l) {
+    Component::serial_fields(io, l);
+    io("node_A", l.node_A);
+    io("node_B", l.node_B);
+    io("G", l.G); // already dt / (2L) (set in init)
+    io("I_hist", l.I_hist);
+  }
 
   void init(Simulation *simulation) {
     simulation->connect_to_node(node_A);
@@ -166,6 +205,25 @@ struct Coupled : public Component {
           "Coupled: |k| = |M| / sqrt(L1 * L2) must be at most " +
           std::to_string(MAX_COUPLING) + " (k = 1 makes the matrix singular)");
     this->M = k * sqrt(L1 * L2);
+  }
+
+  SERIALIZABLE(Coupled, "Coupled", 1)
+  explicit Coupled(SerialTag) {}
+  template <class IO> static void serial_fields(IO &io, Coupled &c) {
+    Component::serial_fields(io, c);
+    io("node_A", c.node_A);
+    io("node_B", c.node_B);
+    io("node_C", c.node_C);
+    io("node_D", c.node_D);
+    io("L1", c.L1);
+    io("L2", c.L2);
+    io("M", c.M);
+    io("k", c.k);
+    io("R1", c.R1); // R1, R2, Rm: set in init from dt
+    io("R2", c.R2);
+    io("Rm", c.Rm);
+    io("I_hist_1", c.I_hist_1);
+    io("I_hist_2", c.I_hist_2);
   }
 
   void init(Simulation *simulation) {

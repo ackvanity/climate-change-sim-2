@@ -93,6 +93,13 @@ export default function Home() {
               watch how each material heats up and cools down over the day.
             </p>
           </Card>
+          <Card title="Electric Grid" simulation="/simulations/grid">
+            <p>
+              Run a small power grid of two power plants and a city, and see
+              how frequency and voltage respond when you change the demand,
+              open a breaker or rewire a transformer.
+            </p>
+          </Card>
         </Collapsible>
       </main>
       <footer className="w-full px-32">

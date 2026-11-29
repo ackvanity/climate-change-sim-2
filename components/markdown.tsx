@@ -4,7 +4,7 @@ import { Fragment, type ReactNode } from 'react';
 
 /**
  * Minimal Markdown renderer. Builds React nodes (never raw HTML), so authored text cannot inject markup.
- * Supports: paragraphs, `#`–`####` headings, `-`/`*` and `1.` lists, fenced code, and inline
+ * Supports: paragraphs, `#`–`####` headings, `-`/`*` and `1.` lists (an indented line continues an item), fenced code, and inline
  * **bold**, *italic*, `code`, [links](https://…) and LaTeX (KaTeX): `$x^2$` inline, `$$…$$` as a display
  * block (also across lines). In `$…$` the opening `$` must be followed, and the closing one preceded, by a
  * non-space, and the closing one must not be followed by a digit, so prices like "$5 and $10" stay text.
@@ -147,8 +147,16 @@ function renderBlocks(source: string): ReactNode[] {
       const ordered = NUMBERED.test(line);
       const re = ordered ? NUMBERED : BULLET;
       const items: string[] = [];
-      for (; i < lines.length && re.test(lines[i]); i++)
+      for (; i < lines.length && re.test(lines[i]); i++) {
         items.push(lines[i].match(re)![1]);
+        // an indented, non-empty line continues the item above it
+        while (
+          i + 1 < lines.length &&
+          /^\s+\S/.test(lines[i + 1]) &&
+          !re.test(lines[i + 1])
+        )
+          items[items.length - 1] += ' ' + lines[++i].trim();
+      }
       const List = ordered ? 'ol' : 'ul';
       out.push(
         <List

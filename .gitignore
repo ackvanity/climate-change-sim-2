@@ -62,3 +62,5 @@ config.json
 # Binary files
 *.so
 *.o
+# grid WASM build: cached KLU objects
+/interface/grid/.build/

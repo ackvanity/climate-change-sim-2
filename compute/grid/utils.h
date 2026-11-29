@@ -1,3 +1,5 @@
+#ifndef GRID_UTIL_H
+#define GRID_UTIL_H
 #include "mp-units/math.h"
 #include "mp-units/systems/isq.h"
 #include "mp-units/systems/si.h"
@@ -22,3 +24,10 @@ using InductancePerLength =
 using CapacitancePerLength =
     quantity<isq::capacitance[unit::F] / isq::length[unit::m]>;
 using Frequency = quantity<isq::frequency[unit::Hz]>;
+
+// std::sqrt is not constexpr until C++26, so define our own constants
+
+constexpr double C_SQRT_2 = 1.4142135623730951;
+constexpr double C_SQRT_3 = 1.7320508075688772;
+constexpr double C_SQRT_6 = 2.449489742783178;
+#endif

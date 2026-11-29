@@ -8,7 +8,7 @@ Each simulation is a "project". Its **code** is the short lowercase name used fo
 | ---------------------------------- | ------------ | ----------------------------------------------------------- |
 | Greenhouse Effect / Global Warming | `greenhouse` | Working end to end (precompute → WASM → UI)                 |
 | Urban Heat (cell-grid heat model)  | `urban`      | Solver → WASM → UI wired; the run diverges (being debugged) |
-| Electric Grid                      | `grid`       | Prototype, unrelated to the others                          |
+| Electric Grid                      | `grid`       | Engine → WASM → UI wired (initial page, demo network)       |
 
 ## Code locations
 
@@ -16,7 +16,7 @@ Each simulation is a "project". Its **code** is the short lowercase name used fo
 | ------------ | ----------------------------------- | ------------------------------------------- | ----------------------------- | --------------------- |
 | `greenhouse` | `compute/greenhouse/` (C++, Python) | `interface/greenhouse/` (WASM + TS binding) | `app/simulations/greenhouse/` | `workpad/greenhouse/` |
 | `urban`      | `compute/urban/` (C++)              | `interface/urban/` (WASM + TS binding)      | `app/simulations/urban/`      | `workpad/urban/`      |
-| `grid`       | `compute/grid/` (Python)            | —                                           | —                             | —                     |
+| `grid`       | `compute/grid/` (C++, header-only)  | `interface/grid/` (WASM + TS binding)       | `app/simulations/grid/`       | —                     |
 
 ## Key files
 
@@ -34,4 +34,6 @@ Each simulation is a "project". Its **code** is the short lowercase name used fo
 | `urban`      | `compute/urban/precompute.cpp`                 | Builds `heat_transfer_rate.bin` (ground infrared gain vs T, CO₂, CH₄; atmosphere fixed)              |
 | `urban`      | `interface/urban/`                             | `urban_wasm.cpp` (C ABI), `build.sh`, `urban.ts` binding, `README.md` (data contract)                |
 | `urban`      | `app/simulations/urban/page.tsx`               | The page: sidebar utilities, grid editor, temperature map, history                                   |
-| `grid`       | `compute/grid/`                                | Circuit-simulation prototype                                                                         |
+| `grid`       | `compute/grid/emt.h`, `components_*.h`         | EMT engine (`Simulation`, KLU solve) and components (lines, generators, transformer, breaker, loads) |
+| `grid`       | `interface/grid/`                              | `grid_wasm.cpp` (C ABI + demo network), `build.sh`, `grid.ts` binding, `README.md` (contract)        |
+| `grid`       | `app/simulations/grid/page.tsx`                | The page: run controls, clickable one-line diagram, selected component's properties, history         |

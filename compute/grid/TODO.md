@@ -5,10 +5,11 @@ Compiled from our conversation. Delete when done.
 ## 1. Finish the port to the `Component` / `Group` structure
 
 - [ ] Port `Simulation::initialize()` (load flow, phasor solve). It needs a per-group hook (e.g. `stamp_phasor`), or replace it (see section 6).
-- [ ] Rewire `python_bindings.cpp` and `compare_perf.cpp`: they still `#include "compute.cpp"`, which is deleted. (`performance_test.cpp` is done.)
-- [ ] Delete or rewrite the stale `emt.cpp` (old copy of the solver) and `components.cpp` (includes the removed `components.h`).
-- [ ] Fix `build_script.sh` / `build_python_binding.sh` for the new file layout (compile and link `emt.cpp` etc. if kept).
-- [ ] Keep `compute_old.cpp` until every kind is ported; compare each against it (scratch differential test).
+- [x] Rewire `python_bindings.cpp`, `performance_test.cpp` (`compare_perf.cpp` deleted, it compared the old and new solver).
+- [x] Delete the stale `emt.cpp`, `components.cpp`, `compute_old.cpp`, `perf.data*`.
+- [x] Fix `build_script.sh` / `build_python_binding.sh` / `build_sparse_suite.sh` for the new file layout.
+- [ ] `compute_old.cpp` is gone: the old solver (with `initialize()`, `DenseLU`, phasor stamping) is in git history (`git show 587e051:compute/grid/compute.cpp`) when porting `initialize()`.
+- [ ] Python bindings do not cover `FollowingInverter`, `Breaker`, `BreakerThreePhase` or `Simulation::initialize` yet.
 
 ## 2. Bugs and cleanup in the new code
 

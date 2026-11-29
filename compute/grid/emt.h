@@ -3,6 +3,7 @@
 
 #include "SuiteSparse/KLU/Include/klu.h"
 #include "exceptions.h"
+#include "serialization.h"
 #include "utils.h"
 #include <bits/stdc++.h>
 
@@ -39,13 +40,22 @@ struct Simulation;
 struct Component {
   int id;
 
+  template <class IO> static void serial_fields(IO &io, Component &c) {
+    io("id", c.id);
+  }
+
   void init(Simulation *simulation);
   void step(Simulation *simulation);
   void stamp(std::vector<std::pair<std::pair<int, int>, Conductance>> &stamped);
   void deinit(Simulation *simulation);
 };
 
+// Root of the Group<C> hierarchy for serialization (Simulation::registry holds
+// unique_ptr<GroupBase>)
 struct GroupBase {
+  static constexpr const char *name = "GroupBase";
+
+  // Not serialized (a raw pointer): Simulation's decode sets it again
   Simulation *simulation;
   virtual void step() = 0;
   virtual void
@@ -62,6 +72,17 @@ struct Group : public GroupBase {
   std::queue<int> free_index;
 
   Group() {}
+
+  // Not constexpr: built from C::name (a constant) at start-up. Use it only
+  // after static initialisation (e.g. not from another global's constructor).
+  static inline const std::string name =
+      std::string("Group<") + C::name + ">";
+  SERIALIZABLE_BODY(Group, 1)
+  template <class IO> static void serial_fields(IO &io, Group &g) {
+    io("components", g.components);
+    io("indexer", g.indexer);
+    io("free_index", g.free_index);
+  }
 
   void step() override {
     for (auto &component : components)
@@ -87,6 +108,26 @@ struct Group : public GroupBase {
 };
 
 struct Simulation {
+  static constexpr const char *name = "Simulation";
+  SERIALIZABLE_BODY(Simulation, 1)
+  // KLU's Common, Symbolic and Numeric are not stored: the first step after
+  // loading rebuilds and refactors the matrix (same matrix, same result)
+  template <class IO> static void serial_fields(IO &io, Simulation &s) {
+    io("dt", s.dt);
+    io("registry", s.registry);
+    io("V", s.V);
+    io("I_hist", s.I_hist);
+    io("modified", s._modified);
+    io("restructure", s._restructure);
+    io("use_count", s.use_count);
+    io("free_nodes", s.free_nodes);
+    io("size", s.size);
+  }
+  static void serial_after_decode(Simulation &s) {
+    for (auto &group : s.registry)
+      group->simulation = &s;
+  }
+
   Time dt;
 
   std::vector<std::unique_ptr<GroupBase>> registry;
@@ -237,7 +278,8 @@ public:
     this->dt = dt;
   }
 
-  ~Simulation() {
+  // virtual so that a subclass can be serialized through Simulation (its root)
+  virtual ~Simulation() {
     klu_free_numeric(&Numeric, &Common);
     klu_free_symbolic(&Symbolic, &Common);
   }

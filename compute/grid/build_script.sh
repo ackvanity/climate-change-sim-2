@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Builds and runs performance_test.cpp. Needs the KLU objects in build/ (run
-# build_sparse_suite.sh once). Usage: ./performance_test.sh [buses] [steps] [seed]
+# Builds one program from a .cpp file of this folder (the simulation code is
+# header-only). Needs the KLU objects in build/ (run build_sparse_suite.sh
+# once). Usage: ./build_script.sh <name without .cpp> [extra compiler flags]
+# The program lands in build/<name>, e.g.
+#   ./build_script.sh performance_test && ./build/performance_test 1000 20000
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "Building SuiteSparse modules"
+if [ $# -lt 1 ]; then
+  echo "usage: $0 <name without .cpp> [extra compiler flags]" >&2
+  exit 1
+fi
 
 SS=SuiteSparse
 INCS="-I$SS/KLU/Include -I$SS/AMD/Include -I$SS/COLAMD/Include -I$SS/BTF/Include -I$SS/SuiteSparse_config"
